@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>From Locked Bootloader to Reverse Engineering</title>
+<meta name="description" content="A self-taught developer's journey from a locked phone to patching a live production Android app.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<nav class="sidenav" id="sidenav">
+  <div class="nav-title">Contents</div>
+  <a href="#preface">Preface</a>
+  <a href="#ch1">1. The Locked Door</a>
+  <a href="#ch2">2. Building From Nothing</a>
+  <a href="#ch3">3. First Flight, Flutter</a>
+  <a href="#ch4">4. Assembling Without a Framework</a>
+  <a href="#ch5">5. Opening Someone Else's App</a>
+  <a href="#ch6">6. The Withdraw Bug</a>
+  <a href="#ch7">7. Building It Back</a>
+  <a href="#ch8">8. The Login Wall</a>
+  <a href="#ch9">9. Tracing Splash</a>
+  <a href="#ch10">10. The Bypass</a>
+  <a href="#ch11">11. Where It Stops</a>
+  <a href="#ch12">12. The Other Door</a>
+  <a href="#ch13">13. The Privilege Line</a>
+  <a href="#afterword">Afterword</a>
+  <a href="#support" class="support-link">Support the book</a>
+</nav>
+
+<button id="navToggle" aria-label="Toggle contents">☰</button>
+
+<main class="content">
+
+  <header class="titleblock">
+    <h1>From Locked Bootloader to Reverse Engineering</h1>
+    <p class="subtitle">A self-taught developer's journey from a locked phone to patching a live production Android app.</p>
+    <p class="byline">by Yogesh Chandane</p>
+  </header>
+
+  <section id="preface" class="chapter">
+    <h2>Preface</h2>
+    <p>This book documents client-side debugging and reverse-engineering work performed only on the author's own devices, on the author's own installed copies of applications. No server, backend, user account, or third-party system was ever accessed, probed, or modified at any point in this project.</p>
+    <p>Every technical boundary described here — including points where further progress would have required circumventing authentication, forging credentials, or accessing systems not owned by the author — is documented as a deliberate stopping point, not a limitation waiting to be worked around.</p>
+    <p>This is a record of how software is read, understood, and responsibly debugged. It is not a guide to unauthorized access, and it should not be read as one.</p>
+  </section>
+
+  <section id="ch1" class="chapter">
+    <h2>Chapter 1: The Locked Door</h2>
+    <p>Every reverse-engineering project needs a device to work on, and this one started with a simple question about the device itself: could it be rooted?</p>
+    <p>The phone was a Samsung Galaxy A06 5G (model SM-A066B/DS), running Android 16 with One UI 8.5, on bootloader binary revision 7. The initial plan had several steps in mind: downgrade Android 16 to Android 15 if a compatible firmware existed, root the phone with Magisk, and eventually build or flash a custom ROM — specifically LineageOS.</p>
+    <p>The first real finding undid the ordering of that plan. There was no visible OEM Unlock option in Developer Settings, and a mistaken assumption had been that rooting the phone might somehow be necessary to make that option appear. Investigation established the opposite: the correct order is bootloader unlock first, then a modified or rooted system, then a custom ROM — never the reverse. ADB and Magisk cannot unlock a bootloader that Samsung has locked; that unlock has to come from the device itself, and without it, nothing downstream is reachable through legitimate means.</p>
+    <p>A second finding closed off an apparent shortcut. A device on bootloader binary 7 cannot simply be downgraded to firmware built for binary 1 — Samsung's anti-rollback protection exists precisely to prevent that. Rooting does not bypass this protection, and OEM unlocking should not be assumed to bypass it either. An older Android 15, binary-1 firmware package was kept on hand for reference, but never flashed as an experiment, because doing so would have been expected to fail outright against a newer, higher binary revision.</p>
+    <p>With the legitimate path closed, the only remaining options were exploit-based: using a known vulnerability to force root access despite the locked bootloader. That path was deliberately not taken. The phone was in daily use for banking and for a cryptocurrency app, Mudrex, and Mudrex was already known to flag the mere presence of the Magisk app as a root risk — even on a phone that was not actually rooted. Pursuing an exploit to force root on a device handling real financial accounts was judged not worth the risk, for the same reason that would come up again, much later, in a very different form: some doors are better left closed, even when a technical path to open them exists.</p>
+    <p>The rooting investigation ended there, officially unresolved. But it left behind two things that mattered more than root access would have: a precise, tested understanding of how Android's bootloader, binary revisions, and rollback protection actually work, and the first real practice reading device state through ADB rather than guessing at it. Both would turn out to be exactly the skills the rest of this book depends on.</p>
+  </section>
+
+  <section id="ch2" class="chapter">
+    <h2>Chapter 2: Building From Nothing</h2>
+    <p>Before any reverse-engineering could begin on someone else's app, there was a more basic question: could the phone itself become a place to write and run code, not just a place to use apps that other people had built? The project's first real step wasn't rooting, and it wasn't Android at all — it was turning a Samsung phone into something closer to a small Linux workstation, using nothing but apps installed from the Play Store.</p>
+    <p>Termux was the first tool, a terminal emulator that runs a real Linux userland on top of Android without needing root, giving access to a package manager and standard compilers. UserLAnd followed soon after, offering a fuller filesystem environment of its own. UserLAnd's first real obstacle was a storage-permission issue — the app running inside its own sandboxed filesystem couldn't see the phone's shared storage until that permission was granted explicitly, a small but instructive reminder that Android treats even its own installed apps as mutually untrusted by default.</p>
+    <p>With a working command line on the phone, picking a first real test became easy: write the same small program, <code>kernel_info</code>, in as many languages as could reasonably be gotten running on-device, and see what each one could and couldn't reach. That list eventually grew to seven: C and C++, C# through Mono, Java, Kotlin, Python, JavaScript through Node.js, and Dart.</p>
+    <p>The program itself stayed deliberately simple — print the kernel version Android was built on, the CPU architecture it was running on, and a few lines read straight out of <code>/proc/cpuinfo</code> and <code>uname</code>. Simple didn't mean trivial: each language reached that same information through a different door. C called straight into the system the way the kernel itself expects user space to ask. Java and Kotlin, running on the exact same device, had to go through the Android runtime's own APIs to get at the same bytes. Python and Node did it through their own standard libraries, one layer removed again. The numbers that came back were identical every time — same kernel, same chip — but the code path to reach them got longer the further the language sat from C.</p>
+    <p>That observation turned into a sharper experiment: taking the same C source file and compiling it with <code>gcc -S</code>, once on the phone (ARM64) and once on the Dell laptop (x86_64), to look at the raw assembly each architecture produced for identical logic. The two outputs didn't just use different instruction names — they reflected two different calling conventions and two different register sets for handing off the same function argument. Seeing that side by side, for a program barely twenty lines long, explained what "architecture" actually means in practice better than any description could have.</p>
+    <p>A side tangent followed naturally: what JTAG actually is, how eMMC storage differs from the NAND inside the phone, how embedded systems expose far less of themselves than a full OS does by design. None of it was strictly necessary for the project ahead, but it filled in a layer of the stack that had, until then, been invisible.</p>
+    <p>By the end of this stage, the phone and the Dell laptop had become two ends of one workflow: write once, understand how differently it runs. That distinction — between a language merely working and a language exposing what's actually happening underneath it — mattered again almost immediately, in a far more specific and far more frustrating way, the moment Flutter entered the picture.</p>
+  </section>
+
+  <section id="ch3" class="chapter">
+    <h2>Chapter 3: First Flight, Flutter</h2>
+    <p>The plan had been to keep doing everything on the phone — write code in Termux or UserLAnd, test on the phone, bring in the laptop only at the very end for signing. Flutter broke that plan within the first few minutes of trying to install it.</p>
+    <p>Google's official Flutter SDK for Linux targets x86_64 only. The phone's processor is ARM64. Termux and UserLAnd both run through a technique that changes what filesystem a process can see, not what instruction set it can execute — so an x86_64 binary dropped into either environment simply refuses to run; the kernel rejects it at the moment it tries to load. Flutter, unpacked and ready, produced nothing but that same architecture mismatch, discovered firsthand rather than looked up in advance.</p>
+    <p>The fix was to stop trying to force Flutter onto the phone at all. Flutter development moved entirely onto the Dell laptop, with the phone kept only as a target device, reachable over USB through <code>adb</code>. A smaller conflict showed up immediately after: <code>which dart</code> was resolving to a different, already-installed Dart binary instead of the one bundled with Flutter, a PATH ordering problem that needed fixing before Flutter's own tools could be trusted to run consistently.</p>
+    <p>The first real project was <code>hello_fireworks</code>, started from Flutter's own default counter-app template — the generic app every fresh <code>flutter create</code> produces, with a floating <code>+</code> button that increments a number. The default was deliberately rebuilt into something more specific: a single button that had to be held down, not tapped, for a full seven seconds before anything happened, and once it had, a small burst of colored particles across the screen — a tiny fireworks animation. The exact numbers (seven seconds, particles, not some other gesture or effect) were close to arbitrary; what mattered was that a long-press-with-duration gesture and a custom particle animation each exercise a different part of Flutter's framework — timed gesture detection on one side, animation and custom painting on the other — so getting both working was a reasonable test of whether the framework had actually been understood, not just copied from a tutorial.</p>
+    <p>The implementation leaned on <code>dart:async</code> for the timer and <code>dart:math</code> for randomized particle positions and velocities, wrapped in a standard <code>MaterialApp</code> and a stateful widget. Getting the hold-timing to feel right took more iteration than expected — too short and it felt accidental, too long and it felt broken — and settled on visible feedback during the hold itself, so the gesture never felt like it was silently failing.</p>
+    <p>Testing moved across three surfaces in sequence, all from the identical source: <code>flutter run -d linux</code> directly on the Dell's own screen, for the fastest possible feedback loop; then Chrome, to confirm the same codebase could also produce a web build with no code changes at all; and finally the real phone, over USB, where the seven-second hold had to be reproduced on an actual touchscreen rather than a mouse click.</p>
+    <p>Successfully running one small, deliberately chosen Flutter app end-to-end across desktop, web, and phone closed out the question of whether a cross-platform UI framework could be built from a standing start. The next question was almost the opposite one: with no framework at all, could a working Android app still be assembled by hand?</p>
+  </section>
+
+  <section id="ch4" class="chapter">
+    <h2>Chapter 4: Assembling Without a Framework</h2>
+    <p>Flutter proved a cross-platform framework could be made to work from scratch. The next question ran in nearly the opposite direction: with no framework at all, using nothing but the Android SDK's own raw command-line tools, could a working APK be assembled by hand — combining more than one language in the same app?</p>
+    <p>Three languages were chosen on purpose: Java, as Android's original language; Kotlin, as its modern official one; and JavaScript, running inside a WebView, as the one guaranteed to be present on any Android device regardless of anything else installed. A small Java <code>Helper</code> class produced a greeting string with a timestamp; Kotlin's <code>MainActivity</code> called that class and displayed the result; a local HTML and JavaScript page, loaded inside a WebView on the same screen, independently computed and displayed its own timestamp. Three separate language runtimes, one screen, one APK.</p>
+    <p>The build chain was assembled tool by tool, entirely from the command line, with no Gradle and no IDE: <code>javac</code> for the Java class, <code>kotlinc</code> for the Kotlin class, <code>d8</code> to convert both into Android's DEX bytecode, <code>aapt2</code> to package resources and produce the APK shell, and <code>apksigner</code> to sign the result for installation — each tool run in order by hand, its output feeding directly into the next.</p>
+    <p>The first real build installed and crashed immediately. <code>adb logcat</code> traced the cause precisely: <code>java.lang.NoClassDefFoundError: kotlin.jvm.internal.Intrinsics</code>. Kotlin's own small runtime library — the one containing helper classes like <code>Intrinsics</code>, which compiled Kotlin code calls into for something as basic as a null-check — had never been bundled into the APK. Unlike Java, where the Android platform supplies almost everything a class needs by default, Kotlin output depends on a separate runtime jar that has to be included explicitly. The fix was a single compiler flag: <code>kotlinc -include-runtime</code> in place of plain <code>kotlinc</code>, producing a jar that carried its own dependencies instead of assuming Android would already have them.</p>
+    <p>Rebuilt and reinstalled, it worked exactly as designed: Java's timestamp, displayed by Kotlin's activity, alongside a WebView independently running its own JavaScript and showing a second, separately generated timestamp — all inside one APK, compiled, packaged, signed, and launched on the same Samsung phone without Flutter, without Gradle, and without any IDE.</p>
+    <p>What the exercise actually proved mattered more than the small app itself. Every one of those raw tools — <code>d8</code>, <code>aapt2</code>, <code>apksigner</code> — is the same tool a framework like Flutter, or Android Studio's own Gradle setup, calls on your behalf, just hidden a layer or two beneath a friendlier interface. Having run that chain once by hand, reading what an existing, unfamiliar APK's build artifacts actually meant — exactly what the next phase of this project required — stopped being a black box.</p>
+    <p>With that foundation in place, the project's attention finally turned outward: from apps built from scratch to an app already built by someone else.</p>
+  </section>
+
+  <section id="ch5" class="chapter">
+    <h2>Chapter 5: Opening Someone Else's App</h2>
+    <p>The app in question was <code>com.rewardadda.funapps</code>, already installed and in regular use. The suspicion that started this half of the project was narrow and specific: a withdrawal request that the app reported as failed, while the underlying bank notification suggested the transaction had actually gone through on the server side. If that suspicion was right, the bug wasn't in whether money moved — it was in how the app decided to interpret and display what the server had already told it.</p>
+    <p>Testing that suspicion meant reading the app's own code, which meant getting the installed APK off the phone in the first place. <code>adb shell pm path com.rewardadda.funapps</code> located the installed package, and <code>adb pull</code> copied it off the device for inspection — the Play Store install, unmodified, exactly as it existed on the phone.</p>
+    <p>Two tools did the actual reading, each suited to a different kind of question. <code>jadx</code> and <code>jadx-gui</code> decompile an APK back into something close to readable Java, reconstructing control flow and variable names well enough to follow the app's logic quickly — ideal for understanding what a piece of code was trying to do, less suited to making precise, reliable edits. <code>apktool</code> works a level lower, disassembling the app into Smali, the human-readable text form of Android's DEX bytecode, and — critically — can reassemble an edited Smali tree back into a working APK. jadx-gui became the tool for exploring and understanding; apktool became the tool for anything that was actually going to be changed.</p>
+    <p>With the APK in hand and both tools in place, the project had what it needed to go looking for the specific line of logic responsible for turning a successful server response into a failure message on screen.</p>
+  </section>
+
+  <section id="ch6" class="chapter">
+    <h2>Chapter 6: The Withdraw Bug</h2>
+    <p>The bug, once found, was in <code>Withdraw$getWithdraw$1.smali</code>, and it was really two separate problems sitting next to each other.</p>
+    <p>The first was an overly strict status check: the code treated any HTTP response code other than exactly <code>200</code> as a failure — <code>response.code() != 200</code> — when in fact any code in the <code>2xx</code> range represents success under the HTTP standard the server itself was built against. A server returning <code>201</code> or <code>204</code> for a withdrawal that had genuinely succeeded would still be read by the app as an outright failure, because the check was narrower than the standard it was supposed to be checking against.</p>
+    <p>The second problem was a silent failure handler. When a request failed for a genuine network reason — no connectivity, a timeout, a dropped connection — the app's <code>onFailure</code> callback did nothing visible at all. No toast, no error message, no changed state on screen. A user in that situation was left staring at an unchanged screen with no way to tell whether the app had frozen, the request was still pending, or something had gone wrong.</p>
+    <p>Both fixes were small and precise. The status check was loosened to accept the full <code>2xx</code> range as success rather than only the single literal value <code>200</code>. The silent <code>onFailure</code> handler was given an actual response: a toast message, so a genuine network error would be visible as a network error, rather than indistinguishable from nothing happening at all.</p>
+    <p>Neither change touched authentication, security, or anything server-side. Both were ordinary client-side error-handling bugs — a status check that was stricter than the protocol it was reading, and a failure path with no user-facing output — of the kind that show up in production apps far more often than most users ever notice.</p>
+  </section>
+
+  <section id="ch7" class="chapter">
+    <h2>Chapter 7: Building It Back</h2>
+    <p>An edit to a Smali file isn't worth anything until it's running on a real device, and getting there meant rebuilding the entire APK from the edited decompiled tree and reinstalling it — a pipeline with several steps, and several ways to get it wrong.</p>
+    <p><code>apktool b</code> recompiled the decompiled project back into an unsigned APK. Because the original app had been signed by its actual developer, with a private key this project had no access to and no right to, a personal keystore had to be generated with <code>keytool</code> to sign this rebuilt version instead — a different, self-owned signature, standing in for the one that couldn't be reused.</p>
+    <p>The first install attempt failed with <code>INSTALL_FAILED_MISSING_SPLIT</code>. The explanation turned out to be a detail of how the Play Store had originally delivered the app: not as one single APK, but as a base APK plus several configuration splits — separate files for screen density, CPU architecture, and language resources — all installed together as one logical unit. Reinstalling only the rebuilt base APK left those split files absent, and the system refused to install an incomplete set. The fix was <code>adb install-multiple</code>, passed every APK file together in one call rather than the base file alone.</p>
+    <p>With that corrected, the full pipeline — decompile, edit, <code>apktool b</code>, sign with the personal keystore, <code>zipalign</code>, <code>apksigner</code>, <code>adb install-multiple</code> — produced a working, installed app with the Withdraw fix live: a 2xx response now read as success, and a genuine network failure now visible as an actual error instead of silence.</p>
+  </section>
+
+  <section id="ch8" class="chapter">
+    <h2>Chapter 8: The Login Wall</h2>
+    <p>The rebuilt, personally-signed app ran — but Google Sign-In inside it stopped working entirely. Where it had previously logged in cleanly, it now failed every time, with no obvious reason from inside the app itself.</p>
+    <p><code>adb logcat</code> traced the actual cause: an error reading, in effect, "Failed to record the consent," tied to a SHA-1 certificate fingerprint mismatch. Google's OAuth configuration for an app isn't tied to the app's package name alone — it's tied to the exact SHA-1 fingerprint of the certificate that signed it, registered in advance in the developer console. Resigning the APK with a new, personal keystore produced a new fingerprint, one Google's servers had never seen associated with this app, and from their side, an unrecognized signer is indistinguishable from a different, unrelated app entirely.</p>
+    <p>This is a structural blocker, not a bug, and the distinction matters. A bug lives in code that can be read, understood, and edited. This lived in a trust record on Google's own servers, matching a specific registered certificate to a specific registered app — nothing in the APK itself, no matter how carefully edited, could satisfy a check that happens entirely outside the device, against a record this project had no authority to change. It was the first clear encounter with a wall that no amount of local skill could reach past, and it wouldn't be the last.</p>
+  </section>
+
+  <section id="ch9" class="chapter">
+    <h2>Chapter 9: Tracing Splash</h2>
+    <p>Google Sign-In's failure didn't block the rest of the investigation — the app still launched, and what decided whether it showed a login screen or went straight to the home screen was a separate question worth answering on its own: what, exactly, made that decision, and where did it live in the code?</p>
+    <p><code>jadx-gui</code> made <code>Splash.java</code> readable enough to follow: a short delay on launch, then a <code>Runnable</code> deciding where to route the user next. That Runnable, however, didn't contain the actual decision — it called into an obfuscated synthetic class, named simply <code>M</code>, where the real routing logic turned out to be hiding.</p>
+    <p>Reading through <code>M</code>'s decompiled logic surfaced the exact branch responsible: a check, inside what amounted to a <code>case 0</code> block, comparing a saved preference string against the literal value <code>"user"</code>. If they matched, the app was being told the user was logged in; if they didn't, it was routed to Onboarding or Login instead. In Smali, that comparison resolved to a single, precise instruction: <code>if-eqz v4, :cond_8</code>.</p>
+    <p>Understanding this fully, before touching anything, mattered more than finding it. A single branch instruction deciding between two very different user experiences is a small, high-leverage piece of code — exactly the kind of thing worth being certain about before changing it.</p>
+  </section>
+
+  <section id="ch10" class="chapter">
+    <h2>Chapter 10: The Bypass</h2>
+    <p>Knowing which instruction mattered in a decompiled read and finding the exact physical file to edit turned out to be two different problems. The project used several <code>smali_classes</code> directories, and a targeted <code>grep</code> across all of them for the class's signature located the real file: <code>smali_classes5/.../M.smali</code>.</p>
+    <p>The edit itself was small and exact: three lines removed — two <code>.line</code> debug-info markers and the <code>if-eqz v4, :cond_8</code> branch instruction itself — so that execution, instead of branching away when the saved preference didn't equal <code>"user"</code>, simply fell straight through into the path that led to the home screen. A screenshot of the edited file, before rebuilding anything, confirmed the change was clean: the file now ran directly from the preceding <code>LOGIN_EVENT</code> string constant into the SDK-version-check block that leads into <code>HomeActivity</code>, with no conditional branch standing in the way.</p>
+    <p>Rebuilding with <code>apktool b</code> recompiled only <code>smali_classes5</code>, confirming the edit's scope had stayed contained to exactly the file intended. Re-signing hit one real snag: <code>zipalign</code> silently refused to overwrite an already-existing, stale aligned APK from an earlier build, leaving <code>apksigner</code> to re-sign that old file instead of the new one without any clear error pointing at the mistake. Deleting the stale file before re-running the full <code>zipalign</code> → <code>apksigner</code> → verify sequence fixed it, and <code>apksigner verify</code> confirmed both <code>v2</code> and <code>v3</code> signature schemes valid on the correct, newly built file.</p>
+    <p>Installed and launched, the result matched the edit exactly: Splash fell straight through to the logged-in home screen every time, locally, regardless of whether any real login had ever happened. The local gate was gone. What remained to be seen was what, if anything, was still standing behind it.</p>
+  </section>
+
+  <section id="ch11" class="chapter">
+    <h2>Chapter 11: Where It Stops</h2>
+    <p>Reaching the home screen without a real login raised an obvious next question: did the app actually work, or had removing a single local check just moved the failure somewhere else? Answering it meant capturing the app's real network traffic and reading it directly, with <code>adb logcat --pid=&lt;pid&gt;</code>.</p>
+    <p>The capture itself took two tries to get right. The first attempt came back completely empty — a stale process ID from before the app had relaunched, or a capture stopped before the log buffer had actually flushed. The second attempt, with the process ID re-confirmed immediately beforehand and the capture left running a few seconds past the triggering action, produced real output.</p>
+    <p>That output showed a clear and consistent split. Requests to <code>/config</code>, <code>/bid</code>, and <code>/device</code> all succeeded normally — these were endpoints that needed no session information to answer, and they behaved exactly as they had before the edit. A request to <code>/user/&lt;userId&gt;/info</code>, by contrast, failed outright: the log showed <code>GET .../user//info</code> — a malformed URL, with nothing where a user ID should have been — sent with a completely empty <code>X-Omni-Session</code> header. The server's response was a <code>404</code>, redirected to <code>/user/usernotfound</code>, returning an HTML error page instead of JSON, which the app's own parser then failed on with a <code>JSONException</code> trying to read <code>&lt;!DOCTYPE</code> as structured data.</p>
+    <p>The meaning of that failure was exact and important: this wasn't a device-integrity check, and it wasn't a leftover local bug. It was the server correctly asking "which specific account is this?" and correctly getting no usable answer, because no real session had ever been established — the local bypass had only ever removed the question Splash asked locally; it had never been able to answer the question the server was asking. That is the precise, legitimate boundary this entire project was built to find, and it marks the line where client-side work ends and someone else's infrastructure begins.</p>
+  </section>
+
+  <section id="ch12" class="chapter">
+    <h2>Chapter 12: The Other Door</h2>
+    <p>With the exact shape of the boundary now understood — a bypass that only ever reached as far as the device's edge — the obvious next question was whether the same approach could be pointed at something else. MobiKwik, a real, RBI-regulated digital wallet already installed on the same phone, came up as a proposed candidate for exactly that.</p>
+    <p>The honest reckoning that followed mattered more than any technical detail. A rewards app's server session and a regulated financial wallet's server session are not the same kind of target, whatever their code might superficially have in common — one guards access to in-app rewards, the other guards access to real regulated money, under real regulatory oversight, with real consequences for anyone found to have circumvented it. Recognizing that difference plainly, rather than treating every server-side wall as interchangeable, was the actual turning point.</p>
+    <p>Underlying the MobiKwik question was a more basic one, asked honestly rather than rhetorically: was the original goal — enough money for a car — ever really worth the legal and personal risk being considered to reach it? Answered plainly, the answer was no. Needing a car and needing to commit financial fraud to get one were never actually the same problem, and conflating them had been the real mistake, long before any technical step was taken.</p>
+    <p>Choosing not to act on a found technical opportunity, even one that might have worked, closes this chapter the way the whole project kept closing its chapters: not with a wall that stopped the work, but with a choice not to walk through a door that stood open.</p>
+  </section>
+
+  <section id="ch13" class="chapter">
+    <h2>Chapter 13: The Privilege Line</h2>
+    <p>One last question deserved its own chapter, because it closes a loop the rest of the book had left open: would rooting the phone — the very thing investigated and abandoned in Chapter 1 — have changed anything about where the rewardadda work stopped?</p>
+    <p>The honest answer is no, and the reason is worth stating precisely rather than just asserted. Root access, together with tools like Magisk modules that defeat Google's Play Integrity attestation, operates on exactly one question: does this device look tampered with? Some apps — banking apps especially — refuse to run at all if the answer is yes. Had rooting been pursued and paired with an integrity bypass, it is plausible that an app checking for root would have been fooled into launching normally instead of refusing to start.</p>
+    <p>But that was never the wall rewardadda's own server put up. Chapter 11 showed the actual failure precisely: an empty <code>X-Omni-Session</code> header, a malformed <code>/user//info</code> request with no user ID to put in it, and a clean 404 in response. That is not a device-integrity check. It is a server asking "do I recognize this specific account?" and correctly getting no answer, because no real login had ever happened. Root privilege lives entirely on the device; the server's session record lives entirely on infrastructure the device has no authority over. No depth of local privilege — user, root, or otherwise — reaches across that gap. These are two unrelated gates, and passing through one says nothing about the other.</p>
+    <p>That is the firm line this whole project kept finding, from a different angle every time: the Withdraw bug, the Splash bypass, the MobiKwik thought experiment, and now root itself. Client-side privilege, however complete, ends at the device's edge. Anything beyond it belongs to whoever actually runs the server, and getting there legitimately means being that person — not impersonating them.</p>
+    <p>Which points to the only direction left that was ever actually open: not further modification of someone else's app, but building something of one's own. Every skill this project exercised — reading bytecode, understanding build and signing pipelines, tracing authentication flows, capturing and reading real network traffic — is exactly the skill set a working Android developer uses every day, aimed instead at an app with your own name on it, your own server, your own users to be honest with. That is the real next chapter, and it starts after this book, not inside it.</p>
+  </section>
+
+  <section id="afterword" class="chapter">
+    <h2>Afterword</h2>
+    <p>What this project actually demonstrates isn't a trick, an exploit, or a shortcut — it's a discipline: real technical competence, exercised repeatedly, paired every time with the restraint to stop at the point where going further would mean crossing from someone else's debugging session into someone else's property. That pairing showed up in different forms throughout — a locked bootloader left locked rather than exploited around, a login screen fixed only up to its local edge, a financial wallet considered and deliberately left untouched — and it is the actual throughline of the book, more than any individual bug or edit.</p>
+    <p>The skills built along the way are not incidental to that discipline; they're its foundation. Reading bytecode well enough to find a single meaningful instruction among thousands. Understanding a build-and-signing pipeline well enough to know exactly why it broke and how to fix it. Capturing and reading real network traffic well enough to tell a device-local problem from a server-side one. Writing the same small program across seven languages and two CPU architectures well enough to see what each layer of abstraction actually costs. Taken together, that is not a collection of unrelated curiosities — it is the working toolkit of an Android developer, already built, already tested, aimed for most of this book at someone else's app.</p>
+    <p>The real next chapter starts after this book, not inside it: the same toolkit, aimed instead at an app with your own name on it, your own server, and your own users to be honest with.</p>
+  </section>
+
+  <section id="support" class="support">
+    <h2>Support this book</h2>
+    <p>This book is free to read. If it was worth your time, you can support it for whatever you think it's worth — including nothing at all.</p>
+    <a class="buy-button" href="#" id="buyLink">Support — pay what you want</a>
+    <p class="support-note">(Replace this link with your Gumroad / Payhip / Instamojo page once it's set up.)</p>
+  </section>
+
+  <footer class="footer">
+    <p>© 2026 Yogesh Chandane</p>
+  </footer>
+
+</main>
+
+<script>
+  const toggle = document.getElementById('navToggle');
+  const nav = document.getElementById('sidenav');
+  toggle.addEventListener('click', () => nav.classList.toggle('open'));
+  document.querySelectorAll('.sidenav a').forEach(a => {
+    a.addEventListener('click', () => nav.classList.remove('open'));
+  });
+</script>
+
+</body>
+</html>
