@@ -126,6 +126,20 @@ code {
   margin-top: 0.75rem;
 }
 
+.qr-code {
+  display: block;
+  max-width: 220px;
+  width: 100%;
+  margin: 1.25rem auto 0.75rem;
+  border-radius: 12px;
+}
+
+.upi-id {
+  font-family: system-ui, sans-serif;
+  font-size: 0.95rem;
+  color: var(--muted);
+}
+
 .footer {
   text-align: center;
   color: var(--muted);
